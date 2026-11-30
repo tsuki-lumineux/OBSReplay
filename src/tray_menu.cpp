@@ -1,4 +1,6 @@
 #include "tray_menu.hpp"
+#include "icon_util.hpp"
+#include "theme_palette.hpp"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -6,35 +8,16 @@
 #include <objidl.h>
 
 #include <algorithm>
-#include <map>
 #include <memory>
-
-// GDI+ expects the min and max macros that NOMINMAX removes.
-namespace Gdiplus { using std::min; using std::max; }
-#include <gdiplus.h>
 
 namespace replay {
 namespace {
-// Colours of each theme, from frontend/app.css (Original) and frontend/themes.css. Keep them in step with those files.
-struct Palette { COLORREF card, raise, line, text, dim, accent, green, warning; };
-constexpr COLORREF hex(unsigned value) { return RGB((value >> 16) & 255, (value >> 8) & 255, value & 255); }
-const Palette& palette(const std::string& theme) {
-    static const std::map<std::string, Palette> palettes{
-        {"original", {hex(0x121924), hex(0x1f2a38), hex(0x344254), hex(0xf5f7fc), hex(0x8e9db2), hex(0x6bb6ff), hex(0x70dfad), hex(0xd3bd8b)}},
-        {"mono", {hex(0x161616), hex(0x262626), hex(0x3e3e3e), hex(0xf2f2f2), hex(0x9c9c9c), hex(0xffffff), hex(0x70dfad), hex(0xd3bd8b)}},
-        {"light", {hex(0xffffff), hex(0xe4e8ee), hex(0x8a94a3), hex(0x0e151f), hex(0x566173), hex(0x0061ba), hex(0x17734a), hex(0x875600)}},
-        {"rose", {hex(0x1e1619), hex(0x31252a), hex(0x4b3c42), hex(0xfaf6f7), hex(0xa7969d), hex(0xf48eb6), hex(0x6fe0b4), hex(0xdccd6c)}},
-        {"amethyst", {hex(0x191721), hex(0x292734), hex(0x413e4f), hex(0xf7f6fb), hex(0x9c99ac), hex(0xb6a1f5), hex(0x70dfad), hex(0xd3bd8b)}},
-        {"ember", {hex(0x1d1713), hex(0x2f2722), hex(0x493f38), hex(0xf9f6f5), hex(0xa59992), hex(0xfb9363), hex(0x62dfb9), hex(0xe2d35f)}}};
-    const auto found = palettes.find(theme);
-    return found == palettes.end() ? palettes.at("original") : found->second;
-}
 Gdiplus::Color colour(COLORREF value, BYTE alpha = 255) { return Gdiplus::Color(alpha, GetRValue(value), GetGValue(value), GetBValue(value)); }
 
 constexpr UINT_PTR fade_timer = 1;
 struct MenuWindow {
     const TrayMenu* menu = nullptr;
-    const Palette* colours = nullptr;
+    const ThemePalette* colours = nullptr;
     HWND hwnd = nullptr;
     HICON icon = nullptr;
     int dpi = 96, hover = -1, result = 0, alpha = 255;
@@ -178,7 +161,7 @@ int show_tray_menu(void* owner, const TrayMenu& menu) {
 
     MenuWindow w;
     w.menu = &menu;
-    w.colours = &palette(menu.theme);
+    w.colours = &theme_palette(menu.theme);
     POINT cursor{};
     GetCursorPos(&cursor);
     w.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, window_class.lpszClassName, L"OBSReplay", WS_POPUP, cursor.x, cursor.y, 0, 0, static_cast<HWND>(owner), nullptr, module, nullptr);
@@ -232,7 +215,7 @@ bool write_tray_menu_image(const TrayMenu& menu, int hover, const std::wstring& 
     {
         MenuWindow w;
         w.menu = &menu;
-        w.colours = &palette(menu.theme);
+        w.colours = &theme_palette(menu.theme);
         w.dpi = 192;
         w.hover = hover;
         w.icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, w.px(26), w.px(26), LR_DEFAULTCOLOR));
@@ -244,5 +227,43 @@ bool write_tray_menu_image(const TrayMenu& menu, int hover, const std::wstring& 
     }
     Gdiplus::GdiplusShutdown(token);
     return saved;
+}
+
+void* create_tray_icon(bool active, int size) {
+    const int px = std::max(16, size);
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    HICON base = static_cast<HICON>(LoadImageW(module, MAKEINTRESOURCEW(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
+    if (!base) return nullptr;
+    Gdiplus::GdiplusStartupInput startup;
+    ULONG_PTR token = 0;
+    if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return base;
+    HICON result = nullptr;
+    {
+        std::unique_ptr<Gdiplus::Bitmap> source = bitmap_from_icon_rgba(base);
+        Gdiplus::Bitmap canvas(px, px, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&canvas);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        if (source) {
+            // Trim ~3% transparent outer margin so the hexagon matches standard full-bleed tray icons like OBS Studio.
+            const Gdiplus::REAL pad_x = static_cast<Gdiplus::REAL>(px) * 0.04f;
+            const Gdiplus::REAL pad_y = static_cast<Gdiplus::REAL>(px) * 0.02f;
+            g.DrawImage(source.get(), -pad_x, -pad_y, static_cast<Gdiplus::REAL>(px) + pad_x * 2.0f, static_cast<Gdiplus::REAL>(px) + pad_y * 2.0f);
+        }
+        if (active) {
+            // Clean, crisp, anti-aliased solid bright red recording dot in the bottom-right corner with no dark border box.
+            const Gdiplus::REAL dot = std::max(6.0f, static_cast<Gdiplus::REAL>(px) * 0.40f);
+            const Gdiplus::REAL x = static_cast<Gdiplus::REAL>(px) - dot;
+            const Gdiplus::REAL y = static_cast<Gdiplus::REAL>(px) - dot;
+            Gdiplus::SolidBrush red_dot(Gdiplus::Color(255, 240, 42, 54));
+            g.FillEllipse(&red_dot, x, y, dot, dot);
+        }
+        result = hicon_from_bitmap(canvas);
+    }
+    Gdiplus::GdiplusShutdown(token);
+    if (result) { DestroyIcon(base); return result; }
+    return base;
 }
 }

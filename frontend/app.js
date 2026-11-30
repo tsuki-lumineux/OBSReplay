@@ -2,9 +2,9 @@
 
 (() => {
   const $ = id => document.getElementById(id);
-  const fields = ["obs_path", "clips_dir", "clip_seconds", "capture", "monitor_id", "output_height", "fps", "encoder", "codec", "quality", "mic_enabled", "mic_device", "desktop_device", "noise", "separate_tracks", "sort_by_app", "save_sound", "start_at_login", "save_hotkey", "show_hotkey", "screenshot_hotkey", "screenshot_enabled", "replay_enabled", "animations_enabled", "theme"];
-  const numbers = new Set(["clip_seconds", "output_height", "fps", "quality"]);
-  const defaults = { obs_path: "", clips_dir: "", clip_seconds: 120, capture: "auto", monitor_id: "", output_height: 1080, fps: 60, encoder: "auto", codec: "h264", quality: 18, mic_enabled: true, mic_device: "default", desktop_device: "default", noise: "off", separate_tracks: true, sort_by_app: true, save_sound: true, start_at_login: true, save_hotkey: "Alt+Z", show_hotkey: "Alt+X", screenshot_hotkey: "Alt+S", screenshot_enabled: true, replay_enabled: true, animations_enabled: true, theme: "original" };
+  const fields = ["obs_path", "clips_dir", "clip_seconds", "capture", "monitor_id", "output_height", "fps", "encoder", "codec", "quality", "mic_enabled", "mic_device", "desktop_device", "noise", "separate_tracks", "sort_by_app", "save_sound", "save_sound_preset", "save_sound_volume", "overlay_toast_enabled", "overlay_toast_position", "start_at_login", "save_hotkey", "show_hotkey", "screenshot_hotkey", "screenshot_enabled", "replay_enabled", "animations_enabled", "theme"];
+  const numbers = new Set(["clip_seconds", "output_height", "fps", "quality", "save_sound_volume"]);
+  const defaults = { obs_path: "", clips_dir: "", clip_seconds: 120, capture: "auto", monitor_id: "", output_height: 1080, fps: 60, encoder: "auto", codec: "h264", quality: 18, mic_enabled: true, mic_device: "default", desktop_device: "default", noise: "off", separate_tracks: true, sort_by_app: true, save_sound: true, save_sound_preset: "chime", save_sound_volume: 125, overlay_toast_enabled: true, overlay_toast_position: "top-right", start_at_login: true, save_hotkey: "Alt+Z", show_hotkey: "Alt+X", screenshot_hotkey: "Alt+S", screenshot_enabled: true, replay_enabled: true, animations_enabled: true, theme: "original" };
   const state = { snapshot: null, tab: "capture", dirty: false, loaded: false, pending: null, recording: null, dismissedError: "", localError: "", optionsKey: "", clipsKey: "", native: false, initialRoute: false };
   let nativeChain = Promise.resolve();
   let pollTimer;
@@ -72,7 +72,7 @@
       panel.hidden = name !== "capture";
       groups[name] = panel;
     }
-    const hints = { obs_path: "Your installed copy of OBS.", clips_dir: "Where saved replays go.", monitor_id: "Recorded when no game is.", clip_seconds: "How far back a save reaches.", quality: "Higher keeps more detail and takes more space.", desktop_device: "Game and system sound.", mic_device: "Used when Record microphone is on.", noise: "Cuts background noise." };
+    const hints = { obs_path: "Your installed copy of OBS.", clips_dir: "Where saved replays go.", monitor_id: "Recorded when no game is.", clip_seconds: "How far back a save reaches.", quality: "Higher keeps more detail and takes more space.", desktop_device: "Game and system sound.", mic_device: "Used when Record microphone is on.", noise: "Cuts background noise.", save_sound_preset: "Notification sound for replay saves and alerts.", save_sound_volume: "Amplifies the alert over game audio (up to 200%).", overlay_toast_position: "Screen corner for in-game save notifications." };
     function moveField(name, group) {
       const input = $(name);
       const row = input.closest(".field");
@@ -135,6 +135,10 @@
     animationRow.innerHTML = '<span><strong>Animations</strong><small>Page, panel and control transitions.</small></span><input type="checkbox" id="animations_enabled" name="animations_enabled" checked>';
     groups.app.append(animationRow);
     for (const name of ["start_at_login", "replay_enabled", "sort_by_app", "save_sound"]) groups.app.append($(name).closest(".check-row"));
+    moveField("save_sound_preset", "app");
+    moveField("save_sound_volume", "app");
+    groups.app.append($("overlay_toast_enabled").closest(".check-row"));
+    moveField("overlay_toast_position", "app");
     const updateRow = document.createElement("div");
     updateRow.className = "setting-row entrance-item";
     updateRow.id = "update-row";
@@ -437,6 +441,14 @@
     $("monitor_id").disabled = mode === "game" || busy();
     $("mic_device").disabled = !$("mic_enabled").checked || busy();
     $("noise").disabled = !$("mic_enabled").checked || busy();
+    const soundOn = $("save_sound").checked;
+    $("save_sound_preset").disabled = !soundOn || busy();
+    $("save_sound_volume").disabled = !soundOn || busy();
+    $("test-save-sound").disabled = !soundOn || !state.native;
+    $("save-sound-volume-value").textContent = `${$("save_sound_volume").value}%`;
+    const toastOn = $("overlay_toast_enabled").checked;
+    $("overlay_toast_position").disabled = !toastOn || busy();
+    $("preview-overlay-toast").disabled = !toastOn || !state.native;
     syncSetupControls();
     for (const label of document.querySelectorAll("[data-switch-label]")) label.textContent = $(label.dataset.switchLabel).checked ? "On" : "Off";
   }
@@ -2404,6 +2416,8 @@
     } catch (error) { showError(error); }
   });
   $("refresh-devices").addEventListener("click", () => dispatch("refresh_options"));
+  $("test-save-sound").addEventListener("click", () => nativeCall("preview_sound", $("save_sound_preset").value, Number($("save_sound_volume").value)).catch(showError));
+  $("preview-overlay-toast").addEventListener("click", () => nativeCall("preview_toast", $("overlay_toast_position").value, $("theme").value, motionEnabled()).catch(showError));
   for (const button of document.querySelectorAll("[data-record]")) button.addEventListener("click", async () => {
     if (recorderStarting) return;
     cancelRecording();

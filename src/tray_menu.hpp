@@ -24,4 +24,7 @@ int show_tray_menu(void* owner, const TrayMenu& menu);
 // Draws the menu to a PNG at 2x, with row `hover` highlighted (-1 for none), without opening a window.
 // Used to check the menu in every theme (OBSREPLAY_TRAY_PREVIEW=<folder>).
 bool write_tray_menu_image(const TrayMenu& menu, int hover, const std::wstring& file);
+// Builds the tray icon at `size` pixels; when `active` is true, composites a red recording badge in the corner.
+// Caller owns the returned HICON (cast as void* to avoid pulling <windows.h> into this header) and frees it with DestroyIcon.
+void* create_tray_icon(bool active, int size);
 }

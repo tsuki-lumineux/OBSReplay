@@ -230,7 +230,9 @@ Json default_settings(const Paths&) {
         {"clip_seconds",120},{"capture","auto"},{"monitor_id",""},{"output_height",1080},{"fps",60},
         {"encoder","auto"},{"codec","h264"},{"quality",18},{"mic_enabled",true},{"mic_device","default"},
         {"desktop_device","default"},{"noise","off"},{"separate_tracks",true},{"sort_by_app",true},
-        {"save_sound",true},{"start_at_login",true},{"save_hotkey","Alt+Z"},{"show_hotkey","Alt+X"},{"screenshot_hotkey","Alt+S"},{"screenshot_enabled",true},{"replay_enabled",true},{"animations_enabled",true},{"theme","original"},{"settings_version",settings_version}};
+        {"save_sound",true},{"save_sound_preset","chime"},{"save_sound_volume",125},
+        {"overlay_toast_enabled",true},{"overlay_toast_position","top-right"},
+        {"start_at_login",true},{"save_hotkey","Alt+Z"},{"show_hotkey","Alt+X"},{"screenshot_hotkey","Alt+S"},{"screenshot_enabled",true},{"replay_enabled",true},{"animations_enabled",true},{"theme","original"},{"settings_version",settings_version}};
 }
 
 ThemeGround theme_ground(const std::string& id) {
@@ -263,6 +265,25 @@ void validate_settings(const Json& settings) {
         if (!settings.contains(key) || !settings[key].is_boolean()) throw std::runtime_error(std::string("Invalid setting: ") + key);
     if (settings.contains("animations_enabled") && !settings["animations_enabled"].is_boolean())
         throw std::runtime_error("Invalid setting: animations_enabled");
+    if (settings.contains("save_sound_preset")) {
+        if (!settings["save_sound_preset"].is_string()) throw std::runtime_error("Invalid setting: save_sound_preset");
+        const auto preset = settings["save_sound_preset"].get<std::string>();
+        if (preset != "chime" && preset != "ping" && preset != "swoosh" && preset != "pop" && preset != "ding")
+            throw std::runtime_error("Unsupported save_sound_preset.");
+    }
+    if (settings.contains("save_sound_volume")) {
+        if (!settings["save_sound_volume"].is_number_integer()) throw std::runtime_error("Invalid setting: save_sound_volume");
+        const int vol = settings["save_sound_volume"].get<int>();
+        if (vol < 25 || vol > 200) throw std::runtime_error("Save sound volume must be between 25% and 200%.");
+    }
+    if (settings.contains("overlay_toast_enabled") && !settings["overlay_toast_enabled"].is_boolean())
+        throw std::runtime_error("Invalid setting: overlay_toast_enabled");
+    if (settings.contains("overlay_toast_position")) {
+        if (!settings["overlay_toast_position"].is_string()) throw std::runtime_error("Invalid setting: overlay_toast_position");
+        const auto pos = settings["overlay_toast_position"].get<std::string>();
+        if (pos != "top-right" && pos != "top-left" && pos != "bottom-right" && pos != "bottom-left")
+            throw std::runtime_error("Unsupported overlay_toast_position.");
+    }
     // The colour theme is the page's business; here it only has to be a short plain id.
     if (settings.contains("theme")) {
         const bool plain = settings["theme"].is_string() && [&] { const auto id = settings["theme"].get<std::string>(); return !id.empty() && id.size() <= 32 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }); }();
@@ -311,6 +332,7 @@ Json load_settings(const Paths& p) {
         if (!stored.is_object()) throw std::runtime_error("Invalid settings format");
         const bool before_versions = !stored.contains("settings_version");
         settings.update(stored);
+        if (settings.value("save_sound_preset", std::string{}) == "classic") settings["save_sound_preset"] = "chime";
         // The screenshot shortcut came in 1.0.5. An older file whose save or show shortcut is already the default gets
         // the first free one of these, so the file still loads.
         if (!stored.contains("screenshot_hotkey"))
@@ -673,8 +695,6 @@ std::string now_iso() {
     snprintf(result,sizeof(result),"%04d-%02d-%02dT%02d:%02d:%02d",value.wYear,value.wMonth,value.wDay,value.wHour,value.wMinute,value.wSecond);
     return result;
 }
-void save_feedback() { PlaySoundW(MAKEINTRESOURCEW(102),GetModuleHandleW(nullptr),SND_RESOURCE|SND_ASYNC|SND_NODEFAULT); }
-void screenshot_feedback() { PlaySoundW(MAKEINTRESOURCEW(104),GetModuleHandleW(nullptr),SND_RESOURCE|SND_ASYNC|SND_NODEFAULT); }
 
 // Reads a picture at a small size and reports whether every sample is close to black. COM must be initialised.
 bool image_is_black(const fs::path& file) {

@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include "controller.hpp"
+#include "audio_feedback.hpp"
 #include "log.hpp"
 #include "integration.hpp"
 #include "obs_socket.hpp"
@@ -99,6 +100,7 @@ struct Controller::Impl {
     Clock::time_point next_connect{}, next_refresh{}, next_detect{}, next_disk{};
     unsigned failures{};
     std::size_t reconcile_at{};  // where the next periodic check of the clip list starts
+    uint64_t save_seq{};
     bool refresh_needed{};
     Json stats;                                 // guarded by mutex
     mutable std::atomic<int64_t> stats_wanted{}; // steady-clock ms of the last request for stats
@@ -106,7 +108,7 @@ struct Controller::Impl {
     // Every change of the app's state goes through update(), so the session log follows it from here.
     static void log_changes(const Json& before, const Json& after) {
         static constexpr const char* watched[] = {"integration", "obs_found", "obs_version", "obs_supported", "winget", "obs_running", "connected", "owned",
-            "replay_active", "capture_ready", "capture_issue", "status", "setup_stage", "install_stage", "compression_update", "quit"};
+            "replay_active", "record_active", "capture_ready", "capture_issue", "status", "setup_stage", "install_stage", "compression_update", "quit"};
         const auto text = [](const Json& value) { return value.is_string() ? quoted_value(value.get<std::string>()) : value.dump(); };
         std::string changes;
         for (const auto key : watched) {
@@ -140,8 +142,8 @@ struct Controller::Impl {
     explicit Impl(Paths value) : paths(std::move(value)), integration(paths) {
         state = {{"settings", Json::object()}, {"options", {{"monitors", Json::array()}, {"audio_inputs", Json::array()}, {"audio_outputs", Json::array()}, {"encoders", Json::array()}}},
             {"integration", false}, {"obs_found", false}, {"obs_version", ""}, {"obs_supported", false}, {"winget", false},
-            {"install_stage", ""}, {"setup_stage", ""}, {"obs_running", false}, {"connected", false}, {"owned", false}, {"replay_active", false}, {"capture_ready", false}, {"capture_issue", ""},
-            {"busy", true}, {"operation", "initializing"}, {"status", "initializing"}, {"message", "Checking your OBS setup…"}, {"error", ""}, {"revision", 0}, {"clips", Json::array()}, {"disk", nullptr}};
+            {"install_stage", ""}, {"setup_stage", ""}, {"obs_running", false}, {"connected", false}, {"owned", false}, {"replay_active", false}, {"record_active", false}, {"capture_ready", false}, {"capture_issue", ""},
+            {"busy", true}, {"operation", "initializing"}, {"status", "initializing"}, {"message", "Checking your OBS setup…"}, {"error", ""}, {"revision", 0}, {"clips", Json::array()}, {"last_save", nullptr}, {"disk", nullptr}};
         worker = std::thread([this] { run(); });
     }
     ~Impl() {
@@ -521,10 +523,13 @@ struct Controller::Impl {
         const auto profile = socket.request("GetProfileList");
         const auto collection = socket.request("GetSceneCollectionList");
         const auto replay = socket.request("GetReplayBufferStatus");
+        Json record;
+        try { record = socket.request("GetRecordStatus", Json::object(), 2000); } catch (...) { record = Json::object(); }
         const bool own = integration.configured() && profile.value("currentProfileName", "") == "OBSReplay" && collection.value("currentSceneCollectionName", "") == "OBSReplay";
         update([&](Json& s) {
             s["connected"] = true; s["obs_running"] = true; s["owned"] = own;
             s["replay_active"] = replay.value("outputActive", false);
+            s["record_active"] = record.value("outputActive", false);
         });
         refresh_needed = false;
         next_refresh = Clock::now() + std::chrono::seconds(5);
@@ -613,7 +618,7 @@ struct Controller::Impl {
     void stop() {
         if (!obs_running()) {
             socket.close();
-            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["obs_running"] = false; });
+            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; s["obs_running"] = false; });
             message("Replay capture is stopped.");
             return;
         }
@@ -658,18 +663,22 @@ struct Controller::Impl {
         const auto bytes = fs::file_size(final, error);
         if (error) throw std::runtime_error("OBS saved the replay, but its file details could not be read.");
         const auto text = path_string(final);
+        const auto saved_at = now_iso();
+        const int clip_seconds = settings().value("clip_seconds", 120);
         Json clips;
         update([&](Json& s) {
             auto& list = s["clips"];
             for (auto it = list.begin(); it != list.end();) {
                 if (path_key(from_string(it->value("path", ""))) == path_key(final)) it = list.erase(it); else ++it;
             }
-            list.insert(list.begin(), Json{{"path", text}, {"name", path_string(final.filename())}, {"app", app}, {"bytes", bytes}, {"saved_at", now_iso()}});
+            list.insert(list.begin(), Json{{"path", text}, {"name", path_string(final.filename())}, {"app", app}, {"bytes", bytes}, {"saved_at", saved_at}});
+            s["last_save"] = Json{{"seq", ++save_seq}, {"ok", true}, {"path", text}, {"name", path_string(final.filename())}, {"app", app}, {"bytes", bytes}, {"clip_seconds", clip_seconds}, {"saved_at", saved_at}, {"error", ""}};
             clips = list;
         });
         try { atomic_write(paths.data / L"clips.json", clips.dump(2)); }
         catch (...) { warning += " The recent-clips list could not be persisted; the video is saved."; }
-        if (sound) save_feedback();
+        const auto value = settings();
+        if (sound) play_save_sound(value.value("save_sound_preset", std::string("chime")), value.value("save_sound_volume", 125));
         update_disk();
         log_info("Replay saved: file={} bytes={} app={} sorted={}", quoted_value(text), bytes, quoted_value(app), sort);
         message(warning.empty() ? "Saved " + path_string(final.filename()) : warning);
@@ -685,8 +694,10 @@ struct Controller::Impl {
                 update([](Json& s) { s["owned"] = false; });
             } else if (type == "ReplayBufferStateChanged") {
                 update([&](Json& s) { s["replay_active"] = data.value("outputActive", false); });
+            } else if (type == "RecordStateChanged") {
+                update([&](Json& s) { s["record_active"] = data.value("outputActive", false); });
             } else if (type == "ExitStarted") {
-                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; });
+                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; });
             } else if (type == "ReplayBufferSaved" && flag("owned")) {
                 const auto path = data.value("savedReplayPath", "");
                 if (path.empty()) continue;
@@ -769,7 +780,7 @@ struct Controller::Impl {
                 ? "The screenshot came out black, so it wasn't kept. In \"Fullscreen games only\" OBS captures only while a game runs full screen."
                 : "The screenshot came out black, so it wasn't kept. OBS captured nothing at that moment.");
         }
-        if (value.value("save_sound", false)) screenshot_feedback();
+        if (value.value("save_sound", false)) play_screenshot_sound(value.value("save_sound_volume", 125));
         const auto text = path_string(tidy_path(file));
         const auto saved_at = now_iso();
         Json clips;
@@ -812,7 +823,7 @@ struct Controller::Impl {
                 socket.close();
                 if (other_session_busy()) throw std::runtime_error("OBS is streaming or recording. Stop it in OBS, then try again. Nothing was changed.");
                 close_all_obs();
-                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["obs_running"] = false; });
+                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; s["obs_running"] = false; });
             } else if (prepare && obs_running()) {
                 stage("closing");
                 if (socket.request("GetStreamStatus").value("outputActive", false) || socket.request("GetRecordStatus").value("outputActive", false))
@@ -834,7 +845,7 @@ struct Controller::Impl {
             if (startup_changed || setup) { set_login_startup(paths, value.value("start_at_login", false)); startup_applied = true; }
             if (prepare) {
                 socket.close();
-                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["obs_running"] = false; });
+                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; s["obs_running"] = false; });
                 stage("configuring");
                 message("Preparing your dedicated OBS profile…");
                 value = integration.prepare(value);
@@ -883,7 +894,7 @@ struct Controller::Impl {
         auto value = settings();
         integration.reset();
         socket.close();
-        update([](Json& s) { s["integration"] = false; s["compression_update"] = false; s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["capture_ready"] = false; s["capture_issue"] = ""; });
+        update([](Json& s) { s["integration"] = false; s["compression_update"] = false; s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; s["capture_ready"] = false; s["capture_issue"] = ""; });
         // "Start replay capture automatically" is kept: without an integration nothing starts, and the next setup
         // has no switch for it, so turning it off here would leave it off for good.
         value["start_at_login"] = false;
@@ -911,7 +922,7 @@ struct Controller::Impl {
             }
             close_obs(from_string(settings().at("obs_path").get<std::string>()));
         }
-        update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["obs_running"] = false; s["quit"] = true; });
+        update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; s["obs_running"] = false; s["quit"] = true; });
     }
 
     void perform(const Action& action) {
@@ -1026,12 +1037,12 @@ struct Controller::Impl {
     }
 
     void background_connection() {
-        if (!socket.connected()) update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; });
+        if (!socket.connected()) update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; });
         const bool running = obs_running();
         update([&](Json& s) { s["obs_running"] = running; });
         if (!running) {
             if (socket.connected()) socket.close();
-            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; });
+            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; });
             next_connect = Clock::now() + std::chrono::seconds(2);
             settle(); return;
         }
@@ -1047,7 +1058,7 @@ struct Controller::Impl {
                 stats = std::move(latest);
             }
         } else if (Clock::now() >= next_connect) {
-            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; });
+            update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; });
             try { connect_once(); }
             catch (const std::exception& e) {
                 socket.close();
@@ -1080,8 +1091,24 @@ struct Controller::Impl {
                 // A queued screenshot that fails keeps the error of the action before it, so a failed save is never hidden.
                 const auto earlier = action->queued ? state_value("error") : std::string{};
                 try { perform(*action); }
-                catch (const std::exception& e) { failure = e.what(); fail(earlier.empty() ? failure : earlier + " The screenshot also failed: " + failure); }
-                catch (...) { failure = "unknown exception"; fail("The action could not be completed. Reconnect and try again."); }
+                catch (const std::exception& e) {
+                    failure = e.what();
+                    if (action->name == "save") {
+                        const auto value = settings();
+                        if (value.value("save_sound", false)) play_save_sound(value.value("save_sound_preset", std::string("chime")), value.value("save_sound_volume", 125));
+                        update([&](Json& s) { s["last_save"] = Json{{"seq", ++save_seq}, {"ok", false}, {"error", failure}, {"saved_at", now_iso()}}; });
+                    }
+                    fail(earlier.empty() ? failure : earlier + " The screenshot also failed: " + failure);
+                }
+                catch (...) {
+                    failure = "unknown exception";
+                    if (action->name == "save") {
+                        const auto value = settings();
+                        if (value.value("save_sound", false)) play_save_sound(value.value("save_sound_preset", std::string("chime")), value.value("save_sound_volume", 125));
+                        update([&](Json& s) { s["last_save"] = Json{{"seq", ++save_seq}, {"ok", false}, {"error", "The replay save could not be completed."}, {"saved_at", now_iso()}}; });
+                    }
+                    fail("The action could not be completed. Reconnect and try again.");
+                }
                 const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count();
                 if (failure.empty()) log_info("Action finished: action={} ms={}", action->name, took);
                 else log_error("Action failed: action={} ms={} error={}", action->name, took, quoted_value(failure));
@@ -1104,7 +1131,7 @@ struct Controller::Impl {
             } catch (const std::exception& e) {
                 log_error("Background check failed: error={}", quoted_value(e.what()));
                 socket.close();
-                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; });
+                update([](Json& s) { s["connected"] = false; s["owned"] = false; s["replay_active"] = false; s["record_active"] = false; });
                 fail(e.what());
                 next_connect = Clock::now() + std::chrono::seconds(2);
                 settle();

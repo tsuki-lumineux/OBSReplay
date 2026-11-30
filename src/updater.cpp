@@ -21,7 +21,7 @@
 
 namespace replay {
 namespace {
-constexpr char repository[] = "JessePepper69/OBSReplay";
+constexpr char repository[] = "tsuki-lumineux/OBSReplay";
 constexpr std::int64_t launch_delay = 10, fresh_for = 3600, daily = 86400, retry_after = 3600;
 constexpr std::size_t notes_limit = 30000;
 

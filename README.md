@@ -6,13 +6,19 @@
 
 Alternative to Shadowplay & OBS Replay buffer to capture clips. Then watch, trim and export the clip without leaving the app.
 
-[![Latest release](https://img.shields.io/github/v/release/JessePepper69/OBSReplay?label=release&color=6d5ef5)](https://github.com/JessePepper69/OBSReplay/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/tsuki-lumineux/OBSReplay?label=release&color=6d5ef5)](https://github.com/tsuki-lumineux/OBSReplay/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6d5ef5)](LICENSE)
 ![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
 
-[![Download](https://img.shields.io/badge/Download-OBSReplay-6d5ef5?style=for-the-badge&logo=github&logoColor=white)](https://github.com/JessePepper69/OBSReplay/releases/latest)
+[![Download](https://img.shields.io/badge/Download-OBSReplay-6d5ef5?style=for-the-badge&logo=github&logoColor=white)](https://github.com/tsuki-lumineux/OBSReplay/releases/latest)
 
 </div>
+
+> [!NOTE]
+> **Custom Fork (`tsuki-lumineux/OBSReplay` · `v1.0.5-tsuki`)** — Modified fork of [JessePepper69/OBSReplay](https://github.com/JessePepper69/OBSReplay) with the following enhancements:
+> - **ShadowPlay-style Overlay Toast:** Always-on-top, non-focus-stealing, per-pixel transparent corner toast notifications on replay save/failure and screenshots, with configurable screen corner and preview.
+> - **Upgraded Notification Audio:** 5 distinct built-in notification sound presets (`chime`, `ping`, `swoosh`, `pop`, `ding`) with software gain amplification (25%–200%) and a **Test sound** preview.
+> - **Dynamic System Tray Icon:** Full RGBA transparent tray icon with an OBS-style bright red indicator dot whenever the Replay Buffer or Recording is active.
 
 https://github.com/user-attachments/assets/bf2eb3b8-5c40-4355-a52d-ab684e762aa1
 

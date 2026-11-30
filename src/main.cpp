@@ -1,8 +1,10 @@
 #include "controller.hpp"
+#include "audio_feedback.hpp"
 #include "media.hpp"
 #include "editor.hpp"
 #include "audio_sessions.hpp"
 #include "installer.hpp"
+#include "overlay_toast.hpp"
 #include "tray_menu.hpp"
 #include "log.hpp"
 #include "resources.hpp"
@@ -269,6 +271,10 @@ struct Desktop {
     bool tray_ready = false;
     bool tray_v4 = false;
     bool menu_open = false;
+    HICON tray_icon_idle = nullptr;
+    HICON tray_icon_active = nullptr;
+    bool tray_active_badge = false;
+    std::wstring tray_tip_text = L"OBSReplay — capture controls";
     bool registered = false;       // save and show
     bool shot_registered = false;  // screenshot
     Binding save_binding, show_binding, shot_binding;
@@ -283,11 +289,13 @@ struct Desktop {
     std::string last_clip;
     std::string last_shot;
     std::size_t last_clip_count = 0;
+    uint64_t last_save_seq = 0;
     bool observed_state = false;
     bool recording_hotkey = false;
     std::chrono::steady_clock::time_point recording_started{};
     bool first_frame_ready = false;
     bool reveal_requested = !start_hidden;
+    replay::OverlayToast overlay_toast;
 
     ~Desktop() {
         KillTimer(hwnd,timer_id);
@@ -297,6 +305,7 @@ struct Desktop {
         KillTimer(hwnd,update_timer_id);
         unregister_keys();
         if (tray_ready) Shell_NotifyIconW(NIM_DELETE,&tray);
+        free_tray_icons();
         RemovePropW(hwnd,instance_property);
         RemoveWindowSubclass(hwnd,desktop_proc,1);
     }
@@ -353,18 +362,48 @@ struct Desktop {
         if (reveal_requested) show(false);
         else hide();
     }
+    void ensure_tray_icons() {
+        const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
+        const int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : 96);
+        if (!tray_icon_idle) tray_icon_idle = static_cast<HICON>(replay::create_tray_icon(false, size));
+        if (!tray_icon_active) tray_icon_active = static_cast<HICON>(replay::create_tray_icon(true, size));
+    }
+    void free_tray_icons() {
+        if (tray_icon_idle) { DestroyIcon(tray_icon_idle); tray_icon_idle = nullptr; }
+        if (tray_icon_active) { DestroyIcon(tray_icon_active); tray_icon_active = nullptr; }
+    }
     void add_tray() {
+        ensure_tray_icons();
         tray = {};
         tray.cbSize = sizeof(tray);
         tray.hWnd = hwnd;
         tray.uID = 1;
         tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         tray.uCallbackMessage = tray_message;
-        tray.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
-        wcscpy_s(tray.szTip, L"OBSReplay — capture controls");
+        tray.hIcon = tray_active_badge && tray_icon_active ? tray_icon_active : tray_icon_idle;
+        wcsncpy_s(tray.szTip, tray_tip_text.c_str(), _TRUNCATE);
         tray_ready = Shell_NotifyIconW(NIM_ADD, &tray) != FALSE;
         replay::log_info("Tray icon: added={}",tray_ready);
         if (tray_ready) { tray.uVersion = NOTIFYICON_VERSION_4; tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &tray) != FALSE; }
+    }
+    void sync_tray(const Json& state) {
+        const bool replay_on = state.value("replay_active", false);
+        const bool record_on = state.value("record_active", false);
+        const bool active = state.value("owned", false) && (replay_on || record_on);
+        const bool configured = state.value("integration", false);
+        const std::wstring hotkey = replay::wide(state.value("settings", Json::object()).value("save_hotkey", std::string("Alt+Z")));
+        const std::wstring tip = active
+            ? (replay_on ? L"OBSReplay — Capturing (" + hotkey + L" to save)" : L"OBSReplay — Recording active")
+            : !configured ? L"OBSReplay — Setup required" : L"OBSReplay — Capture stopped";
+        if (active == tray_active_badge && tip == tray_tip_text) return;
+        tray_active_badge = active;
+        tray_tip_text = tip;
+        if (!tray_ready) return;
+        ensure_tray_icons();
+        tray.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        tray.hIcon = active && tray_icon_active ? tray_icon_active : tray_icon_idle;
+        wcsncpy_s(tray.szTip, tip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &tray);
     }
     void command(const std::string& action) {
         const auto result = controller->dispatch(action);
@@ -449,6 +488,7 @@ struct Desktop {
     void reconcile() {
         try {
             const auto state = Json::parse(controller->snapshot());
+            sync_tray(state);
             if (state.value("quit",false)) { app->post([app=app] { app->quit(); });return; }
             const auto error=state.value("error",std::string{});
             std::string clip;
@@ -460,15 +500,75 @@ struct Desktop {
             // is a new save. A newest clip that changes because one was deleted is not a save either: the list must grow.
             const bool starting=state.value("operation",std::string{})=="initializing";
             const std::string shot=state.contains("last_screenshot") && state["last_screenshot"].is_object() ? state["last_screenshot"].value("path",std::string{}) : std::string{};
-            if (observed_state && !starting && (!window->visible() || window->minimized())) {
-                if (!error.empty() && error!=last_error) notify(error);
-                else if (!clip.empty() && clip!=last_clip && clip_count>last_clip_count) notify("Replay saved: "+replay::path_string(replay::from_string(clip).filename()));
-                else if (!shot.empty() && shot!=last_shot) notify("Screenshot saved: "+replay::path_string(replay::from_string(shot).filename()));
+            const Json last_save=state.contains("last_save") && state["last_save"].is_object() ? state["last_save"] : Json();
+            const uint64_t save_seq=last_save.is_object() ? last_save.value("seq",uint64_t{0}) : 0;
+            const auto& cfg=state.at("settings");
+            const bool toast_enabled=cfg.value("overlay_toast_enabled",true);
+            const bool hidden_or_unfocused=!window->visible() || window->minimized() || GetForegroundWindow()!=hwnd;
+            const auto format_size=[](uint64_t bytes) -> std::string {
+                if (!bytes) return {};
+                char buf[32]{};
+                if (bytes>=1024ull*1024*1024) snprintf(buf,sizeof(buf),"%.1f GB",static_cast<double>(bytes)/(1024.0*1024.0*1024.0));
+                else if (bytes>=1024ull*1024) snprintf(buf,sizeof(buf),"%.1f MB",static_cast<double>(bytes)/(1024.0*1024.0));
+                else snprintf(buf,sizeof(buf),"%.0f KB",std::max(1.0,static_cast<double>(bytes)/1024.0));
+                return buf;
+            };
+            const auto format_len=[](int seconds) -> std::string {
+                if (seconds<=0) return {};
+                if (seconds<60) return std::to_string(seconds)+"s";
+                if (seconds%60==0) return std::to_string(seconds/60)+"m";
+                return std::to_string(seconds/60)+"m "+std::to_string(seconds%60)+"s";
+            };
+            if (observed_state && !starting) {
+                if (save_seq>last_save_seq) {
+                    const bool ok=last_save.value("ok",false);
+                    if (toast_enabled && hidden_or_unfocused) {
+                        replay::OverlayToastData toast;
+                        toast.success=ok;
+                        toast.theme=cfg.value("theme",std::string("original"));
+                        toast.position=cfg.value("overlay_toast_position",std::string("top-right"));
+                        toast.animate=cfg.value("animations_enabled",true);
+                        if (ok) {
+                            const auto app_name=last_save.value("app",std::string{});
+                            const auto file_name=last_save.value("name",std::string{});
+                            const auto sz=format_size(last_save.value("bytes",uint64_t{0}));
+                            const auto len=format_len(last_save.value("clip_seconds",0));
+                            toast.title=replay::wide(app_name.empty() ? std::string("Replay saved") : "Replay saved · "+app_name);
+                            std::string detail=file_name;
+                            if (!sz.empty()) detail+=" · "+sz;
+                            if (!len.empty()) detail+=" · up to "+len;
+                            toast.detail=replay::wide(detail);
+                        } else {
+                            toast.title=L"Replay save failed";
+                            toast.detail=replay::wide(last_save.value("error",std::string("Could not save replay.")));
+                        }
+                        overlay_toast.show(toast);
+                    } else if (!window->visible() || window->minimized()) {
+                        if (ok) notify("Replay saved: "+last_save.value("name",std::string{}));
+                        else notify(last_save.value("error",std::string("Replay save failed.")));
+                    }
+                } else if (!shot.empty() && shot!=last_shot && hidden_or_unfocused) {
+                    const auto name=replay::path_string(replay::from_string(shot).filename());
+                    if (toast_enabled) {
+                        replay::OverlayToastData toast;
+                        toast.success=true;
+                        toast.theme=cfg.value("theme",std::string("original"));
+                        toast.position=cfg.value("overlay_toast_position",std::string("top-right"));
+                        toast.animate=cfg.value("animations_enabled",true);
+                        toast.title=L"Screenshot saved";
+                        toast.detail=replay::wide(name);
+                        overlay_toast.show(toast);
+                    } else if (!window->visible() || window->minimized()) {
+                        notify("Screenshot saved: "+name);
+                    }
+                } else if ((!window->visible() || window->minimized()) && !error.empty() && error!=last_error) {
+                    notify(error);
+                }
             }
             // A new replay or error reaches an open window at once: the page is told to read the state now
             // and does not wait for its own one-second timer, which Windows may slow down for a window without focus.
             if (observed_state && first_frame_ready && reveal_requested && (clip!=last_clip || error!=last_error || shot!=last_shot)) view->execute("window.dispatchEvent(new CustomEvent('obsreplay:state'))");
-            last_error=error;last_clip=clip;last_shot=shot;last_clip_count=clip_count;if (!starting) observed_state=true;
+            last_error=error;last_clip=clip;last_shot=shot;last_clip_count=clip_count;last_save_seq=save_seq;if (!starting) observed_state=true;
             if (recording_hotkey) {
                 if (std::chrono::steady_clock::now()-recording_started<std::chrono::seconds(45)) return;
                 recording_hotkey=false;
@@ -588,6 +688,7 @@ LRESULT CALLBACK desktop_proc(HWND hwnd,UINT message,WPARAM w,LPARAM l,UINT_PTR,
         if (message==show_message) { desktop.show();return 0; }
         if (message==quit_message) { replay::log_info("Quit requested by the installer");desktop.app->post([app=desktop.app] { app->quit(); });return 0; }
         if (message==taskbar_message) { desktop.add_tray();return 0; }
+        if (message==WM_DPICHANGED) { desktop.free_tray_icons(); if (desktop.tray_ready) { desktop.ensure_tray_icons(); desktop.tray.uFlags=NIF_ICON; desktop.tray.hIcon=desktop.tray_active_badge && desktop.tray_icon_active ? desktop.tray_icon_active : desktop.tray_icon_idle; Shell_NotifyIconW(NIM_MODIFY,&desktop.tray); } }
         if (message==tray_message) {
             const UINT event=LOWORD(l);
             if (event==NIN_SELECT || event==NIN_KEYSELECT || event==WM_LBUTTONDBLCLK) desktop.show();
@@ -747,6 +848,17 @@ coco::stray start(saucer::application* app) {
         view.set_force_dark(!next.light);
     });
     view.expose("set_theme",[&](std::string id) { return controller.set_theme(id); });
+    view.expose("preview_sound",[](std::string preset,int volume) { replay::play_save_sound(preset,volume); });
+    view.expose("preview_toast",[&](std::string position,std::string theme,bool animate) {
+        replay::OverlayToastData toast;
+        toast.success=true;
+        toast.theme=std::move(theme);
+        toast.position=std::move(position);
+        toast.animate=animate;
+        toast.title=L"Replay saved · Example Game";
+        toast.detail=L"Replay 2026-11-30 17-15-00.mp4 · 48.2 MB · up to 2m";
+        desktop.overlay_toast.show(toast);
+    });
     view.expose("installed",[] { return replay::installed(); });
     view.expose("uninstall",[]() -> std::expected<bool,std::string> {
         if (!replay::start_uninstall()) return std::unexpected("The uninstaller could not start. Use Installed apps in Windows Settings instead.");

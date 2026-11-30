@@ -66,8 +66,6 @@ void repair_login_startup(const Paths& p);
 std::string random_secret();
 std::string sha256_base64(const std::string& input);
 std::string now_iso();
-void save_feedback();
-void screenshot_feedback();
 // Whether a picture file is black all over (read small). False when it cannot be read.
 bool image_is_black(const fs::path& file);
 // True while a process with this executable name (for example L"NVIDIA Overlay.exe") is running.
