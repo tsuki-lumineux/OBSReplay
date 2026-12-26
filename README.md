@@ -15,7 +15,7 @@ Alternative to Shadowplay & OBS Replay buffer to capture clips. Then watch, trim
 </div>
 
 > [!NOTE]
-> **Custom Fork (`tsuki-lumineux/OBSReplay` · `v1.0.5-tsuki`)** — Modified fork of [JessePepper69/OBSReplay](https://github.com/JessePepper69/OBSReplay) with the following enhancements:
+> **Custom Fork (`tsuki-lumineux/OBSReplay` · `v1.0.5-tsuki.2`)** — Modified fork of [JessePepper69/OBSReplay](https://github.com/JessePepper69/OBSReplay) (synced through upstream `v1.0.6`) with the following enhancements:
 > - **ShadowPlay-style Overlay Toast:** Always-on-top, non-focus-stealing, per-pixel transparent corner toast notifications on replay save/failure and screenshots, with configurable screen corner and preview.
 > - **Upgraded Notification Audio:** 5 distinct built-in notification sound presets (`chime`, `ping`, `swoosh`, `pop`, `ding`) with software gain amplification (25%–200%) and a **Test sound** preview.
 > - **Dynamic System Tray Icon:** Full RGBA transparent tray icon with an OBS-style bright red indicator dot whenever the Replay Buffer or Recording is active.

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
-project(OBSReplay VERSION 1.0.5 LANGUAGES CXX RC)
-set(OBSREPLAY_DISPLAY_VERSION "${PROJECT_VERSION}-tsuki")
+project(OBSReplay VERSION 1.0.6 LANGUAGES CXX RC)
+set(OBSREPLAY_DISPLAY_VERSION "1.0.5-tsuki.2")
 
 if(NOT WIN32)
   message(FATAL_ERROR "OBSReplay currently supports Windows x64.")
